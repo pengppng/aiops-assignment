@@ -1,0 +1,53 @@
+groups:
+  - name: agent-api-alerts
+    rules:
+      - alert: AgentAPIDown
+        expr: up{job="agent-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Agent API is down"
+          description: "The agent API has been unreachable for more than 1 minute."
+
+      # TODO: Implement alerting for abnormal rejection rates
+      # Consider: What rejection rate is "normal" for this system?
+      #           How do you distinguish a real problem from noise?
+      # 
+      # Observe the running system before setting thresholds.
+      # → # using ratio instead of raw count so it still makes sense when traffic is low or high 
+      # 30% felt reasonable after looking at the traffic generator — normal rejections exist but shouldn't be that high
+      - alert: HighRejectionRate
+        expr: >
+          rate(agent_rejections_total[5m])
+          /
+          rate(agent_requests_total{route="/ask"}[5m])
+          > 0.3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rejection rate on agent API"
+          description: >
+            Rejection rate is {{ humanizePercentage $value }} of traffic (threshold: 30%).
+            Check which rejection reason is dominant:
+            rate(agent_rejections_total[5m]) by (reason)
+
+      # TODO: Implement alerting for sudden changes in rejection behavior
+      # Consider: What constitutes a "spike" vs normal variance?
+      #           How do you compare current behavior to baseline?
+      # → # compare against 1hr ago to catch sudden changes rather than just high absolute numbers
+      # 2.5x threshold — tried 3x but felt too loose, 2x might be too noisy at night
+      - alert: RejectionRateSpike
+        expr: >
+          rate(agent_rejections_total[5m])
+          > 2.5 * rate(agent_rejections_total[5m] offset 1h)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rejection rate spike detected"
+          description: >
+            Rejection rate is {{ humanize $value }} req/s, more than 2.5x the rate
+            from 1 hour ago. This may indicate a coordinated attack or a bad deploy.
+            Investigate by reason: rate(agent_rejections_total[5m]) by (reason)

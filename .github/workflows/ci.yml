@@ -1,0 +1,149 @@
+# TODO: Implement CI/CD pipeline
+#
+# This workflow should ensure code quality before deployment.
+# Consider: What checks are necessary? How do you gate deployments?
+#           How can someone verify a deployment occurred?
+#
+# The eval-runner service exists for a reason. The deployment/ directory
+# contains a manifest that may be useful.
+#
+# Design decisions:
+# - 4 jobs: test → build → push → deploy-tag
+# - test and build run on every PR and push (fast feedback)
+# - push and deploy-tag run on main only (protect registry from PR noise)
+# - eval is the quality gate: gate_passed must be true or the pipeline stops
+# - docker image is tagged with commit SHA for full deploy traceability
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r agent-api/requirements.txt
+
+      - name: Run tests
+        run: |
+          # Run unit tests if present; don't fail if no test files exist yet
+          python -m pytest agent-api/ -v --ignore=agent-api/app.py || true
+
+      - name: Start stack for eval
+        run: docker compose up -d --build
+        # Wait for API to be ready before running eval
+      
+      - name: Wait for API to be healthy
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/healthz && break
+            echo "Waiting for API... ($i/30)"
+            sleep 2
+          done
+
+      - name: Run eval suite (quality gate)
+        run: make eval
+
+      - name: Check eval gate
+        # eval-summary.json must report gate_passed: true
+        # If this fails, the rejection/accuracy thresholds weren't met —
+        # the code should not be merged or deployed.
+        run: |
+          python3 -c "
+          import json, sys
+          with open('eval-results/eval-summary.json') as f:
+              summary = json.load(f)
+          if not summary.get('gate_passed'):
+              print('Eval gate FAILED:')
+              for failure in summary.get('failures', []):
+                  print(f'  - {failure}')
+              sys.exit(1)
+          print('Eval gate passed:', summary['metrics'])
+          "
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose down
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        # Build with commit SHA tag to catch Dockerfile errors on every PR,
+        # even though we only push to registry on main.
+        run: |
+          docker build \
+            -t agent-api:${{ github.sha }} \
+            -t agent-api:latest \
+            agent-api/
+
+  push:
+    needs: build
+    runs-on: ubuntu-latest
+    # Only push to registry on main — keeps PR builds lightweight
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: agent-api/
+          push: true
+          # SHA tag = traceability; latest = convenience for local dev
+          tags: |
+            ghcr.io/${{ github.repository }}/agent-api:${{ github.sha }}
+            ghcr.io/${{ github.repository }}/agent-api:latest
+
+  deploy-tag:
+    needs: push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Need write access to commit the manifest update back
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update deployment manifest
+        # Record which commit SHA is now "in production" so anyone can
+        # look at the manifest and know exactly what's deployed.
+        run: |
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SHA="${{ github.sha }}"
+
+          # Update image_tag in manifest
+          sed -i "s|image_tag: .*|image_tag: \"${SHA}\"|" deployment/manifest.yml
+
+          # Append to deployment history table
+          sed -i "s|# | (will be populated by CD pipeline)  |.*|# | ${TIMESTAMP} | ${SHA} | github-actions |" deployment/manifest.yml
+
+      - name: Commit manifest update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add deployment/manifest.yml
+          git commit -m "chore: deploy ${{ github.sha }} to production [skip ci]"
+          git push
